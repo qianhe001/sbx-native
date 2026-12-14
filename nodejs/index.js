@@ -4,6 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const http = require('http');
+const net = require('net');
 const crypto = require('crypto');
 const axios = require('axios');
 const koffi = require('koffi');
@@ -22,21 +23,21 @@ const UUID           = process.env.UUID           || '0a6568ff-ea3c-4271-9020-45
 const NEZHA_SERVER   = process.env.NEZHA_SERVER   || '';         // 哪吒面板地址，v1形式：nz.serv00.net:8008
 const NEZHA_PORT     = process.env.NEZHA_PORT     || '';         // v1哪吒请留空，v0 agent端口
 const NEZHA_KEY      = process.env.NEZHA_KEY      || '';         // v1的NZ_CLIENT_SECRET或v0 agent密钥
-const ARGO_DOMAIN    = process.env.ARGO_DOMAIN    || '';         // argo固定隧道域名,留空即使用临时隧道
-const ARGO_AUTH      = process.env.ARGO_AUTH      || '';         // argo固定隧道token或json,留空即使用临时隧道
+const ARGO_DOMAIN    = process.env.ARGO_DOMAIN    || 'mytune.59136.cc.cd';         // argo固定隧道域名,留空即使用临时隧道
+const ARGO_AUTH      = process.env.ARGO_AUTH      || 'eyJhIjoiMjc5Y2JlZTk5YjNkYTI0NzkxOGNjMWY1ZWQ2NzkzZjkiLCJ0IjoiOGM2MzA4NzQtNjlmMC00ZGM5LWI2MzEtODBjYTJlZjQzMGI4IiwicyI6IlpUY3lNRE00Tm1VdE9ETTJOQzAwTm1ZM0xXRm1NRFV0TWpSbE1HVmpORFZqWlRBeCJ9';         // argo固定隧道token或json,留空即使用临时隧道
 const ARGO_PORT   = Number(process.env.ARGO_PORT) || 8001;       // argo固定隧道端口
 const S5_PORT        = process.env.S5_PORT        || '';         // socks5端口，留空不启用
 const TUIC_PORT      = process.env.TUIC_PORT      || '';         // tuic端口，留空不启用
-const HY2_PORT       = process.env.HY2_PORT       || '';         // hy2端口，留空不启用
+const HY2_PORT       = process.env.HY2_PORT       || '26790';         // hy2端口，留空不启用
 const ANYTLS_PORT    = process.env.ANYTLS_PORT    || '';         // AnyTLS端口，留空不启用
 const REALITY_PORT   = process.env.REALITY_PORT   || '';         // reality端口，留空不启用
 const CFIP           = process.env.CFIP           || 'saas.sin.fan'; // 优选域名或优选IP
 const CFPORT         = Number(process.env.CFPORT) || 443;        // 优选域名或优选IP对应端口
-const PORT           = Number(process.env.PORT)   || 3000;       // http订阅端口
+const PORT           = Number(process.env.PORT)   || 26790;       // http订阅端口
 const NAME           = process.env.NAME           || '';         // 节点名称
 const CHAT_ID        = process.env.CHAT_ID        || '';         // Telegram chat_id，两个变量不全不推送
 const BOT_TOKEN      = process.env.BOT_TOKEN      || '';         // Telegram bot_token，两个变量不全不推送
-const DISABLE_ARGO   = process.env.DISABLE_ARGO   || false;      // 设置为true时禁用argo
+const DISABLE_ARGO   = process.env.DISABLE_ARGO   || true;       // 设置为true时禁用argo
 const SHOW_LOG       = !['false', 'disable', 'no'].includes((process.env.SHOW_LOG || 'true').toLowerCase()); // 是否显示日志输出，true/yes显示，false/disable/no屏蔽，默认显示
 // ==============================================================
 
@@ -735,9 +736,10 @@ async function generateLinks(argoDomain) {
 
   let subTxt = '';
 
-  // VMess+WS (argo)
-  if ((DISABLE_ARGO !== 'true' && DISABLE_ARGO !== true) && argoDomain) {
-    const vmessNode = `vmess://${Buffer.from(JSON.stringify({ v: '2', ps: `${nodeName}`, add: CFIP, port: CFPORT, id: UUID, aid: '0', scy: 'auto', net: 'ws', type: 'none', host: argoDomain, path: '/vmess-argo?ed=2560', tls: 'tls', sni: argoDomain, alpn: '', fp: 'firefox' })).toString('base64')}`;
+  // VMess+WS (argo / CDN回源)
+  const vmessDomain = argoDomain || ARGO_DOMAIN;
+  if (vmessDomain) {
+    const vmessNode = `vmess://${Buffer.from(JSON.stringify({ v: '2', ps: `${nodeName}`, add: CFIP, port: CFPORT, id: UUID, aid: '0', scy: 'auto', net: 'ws', type: 'none', host: vmessDomain, path: '/vmess-argo?ed=2560', tls: 'tls', sni: vmessDomain, alpn: '', fp: 'firefox' })).toString('base64')}`;
     subTxt = vmessNode;
   }
 
@@ -862,10 +864,33 @@ function startHttpServer(subTxt) {
     } else if (url.pathname === '/') {
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
       res.end(`Hello world!<br><br>You can access /${SUB_PATH}(Default: /sub) get your nodes!`);
+    } else if (url.pathname === '/vmess-argo') {
+      res.statusCode = 400;
+      res.end('Bad Request: WebSocket upgrade required');
     } else {
       res.statusCode = 404;
       res.end('Not Found');
     }
+  });
+
+  // 将 /vmess-argo 的 WebSocket 流量转发到 sing-box 的 ARGO_PORT (8001)
+  server.on('upgrade', (req, socket, head) => {
+    if (!req.url || !req.url.startsWith('/vmess-argo')) {
+      socket.destroy();
+      return;
+    }
+    const upstream = net.connect(ARGO_PORT, '127.0.0.1', () => {
+      let raw = `${req.method} ${req.url} HTTP/${req.httpVersion}\r\n`;
+      for (let i = 0; i < req.rawHeaders.length; i += 2) {
+        raw += `${req.rawHeaders[i]}: ${req.rawHeaders[i + 1]}\r\n`;
+      }
+      upstream.write(raw + '\r\n');
+      if (head && head.length) upstream.write(head);
+      socket.pipe(upstream);
+      upstream.pipe(socket);
+    });
+    upstream.on('error', () => socket.destroy());
+    socket.on('error', () => upstream.destroy());
   });
 
   function tryListen(port, retries) {
